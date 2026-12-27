@@ -37,6 +37,11 @@
     #define OriginalFPS 60          // 50 for PAL games
 #endif
 
+// 0 = leave the on-screen text out of the compiled shader (loads faster)
+#ifndef CRT_OSD
+    #define CRT_OSD 1
+#endif
+
 #define OUT_W AspectSize_X
 #define OUT_H AspectSize_Y
 #define SIG_W (Resolution_X * 2)
@@ -98,6 +103,10 @@ uniform float SCART_SOFT < ui_type = "slider"; ui_category = "RF, VGA AND SCART"
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.05; > = 0.4;
 uniform float VGA_SOFT < ui_type = "slider"; ui_category = "RF, VGA AND SCART"; ui_label = "VGA cable softness";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.05; > = 0.25;
+uniform float COMPONENT_SOFT < ui_type = "slider"; ui_category = "RF, VGA AND SCART"; ui_label = "Component cable softness";
+    ui_min = 0.0; ui_max = 1.0; ui_step = 0.05; > = 0.5;
+uniform float SVIDEO_SOFT < ui_type = "slider"; ui_category = "RF, VGA AND SCART"; ui_label = "S-Video cable softness";
+    ui_min = 0.0; ui_max = 1.0; ui_step = 0.05; > = 0.65;
 uniform float SCANDIST < ui_type = "slider"; ui_category = "SCANLINES AND BEAM"; ui_label = "Distance between scanlines";
     ui_min = 1.0; ui_max = 1.8; ui_step = 0.05; > = 1.0;
 uniform float SHARPV < ui_type = "slider"; ui_category = "SCANLINES AND BEAM"; ui_label = "Vertical sharpness";
@@ -220,6 +229,8 @@ sampler sBack { Texture = BackBufferTex; MinFilter = POINT; MagFilter = POINT; }
 texture texSource { Width = Resolution_X; Height = Resolution_Y; Format = RGBA8; };
 texture texSignal { Width = SIG_W; Height = Resolution_Y; Format = RGBA8; };
 texture texSigState { Width = 2; Height = 1; Format = RGBA8; };
+texture texRaw { Width = SIG_W; Height = Resolution_Y; Format = RGBA8; };
+texture texOsdLut < source = "crt-display-osd.png"; > { Width = 372; Height = 26; Format = RGBA8; };
 texture texGlitch { Width = SIG_W; Height = Resolution_Y; Format = RGBA8; };
 texture texHBeam { Width = OUT_W; Height = Resolution_Y; Format = RGBA16F; };
 texture texSense { Width = 2; Height = 256; Format = RGBA32F; };
@@ -230,12 +241,15 @@ texture texAfterPrev { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 texture texPersist { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 texture texGlowH { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 texture texGlow { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
+texture texResidual { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 texture texSpread { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 texture texHalH { Width = OUT_W; Height = OUT_H; Format = RGBA16F; };
 
 sampler sSource { Texture = texSource; POINT_SAMPLER };
 sampler sSignal { Texture = texSignal; POINT_SAMPLER };
 sampler sSigState { Texture = texSigState; POINT_SAMPLER };
+sampler sRaw { Texture = texRaw; POINT_SAMPLER };
+sampler sOsdLut { Texture = texOsdLut; POINT_SAMPLER };
 sampler sGlitch { Texture = texGlitch; POINT_SAMPLER };
 sampler sHBeam { Texture = texHBeam; POINT_SAMPLER };
 sampler sSense { Texture = texSense; POINT_SAMPLER };
@@ -246,6 +260,7 @@ sampler sAfterPrev { Texture = texAfterPrev; POINT_SAMPLER };
 sampler sPersist { Texture = texPersist; };
 sampler sGlowH { Texture = texGlowH; };
 sampler sGlow { Texture = texGlow; POINT_SAMPLER };
+sampler sResidual { Texture = texResidual; POINT_SAMPLER };
 sampler sSpread { Texture = texSpread; };
 sampler sHalH { Texture = texHalH; };
 
@@ -456,8 +471,8 @@ float4 PS_Source(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     int n = SRC_FILTER == 0 ? 1 : 4;
     float3 acc = float3(0.0, 0.0, 0.0);
-    for (int j = 0; j < n; j++)
-    for (int i = 0; i < n; i++)
+    [loop] for (int j = 0; j < n; j++)
+    [loop] for (int i = 0; i < n; i++)
     {
         // the middle half of the pixel: its edges blur into the neighbours
         // when the screen is not a whole multiple of the game picture
@@ -664,7 +679,7 @@ float3 decode(float x, float ln)
 }
 
 // S-Video and Component keep brightness apart from color
-float3 separate(float x, float ln, float cycles)
+float3 separate(float x, float ln, float cycles, float soft)
 {
     float cpp = carrier_cycles() / game_size().x;
     float span = cycles / cpp;                       // color filter width, pixels
@@ -677,7 +692,9 @@ float3 separate(float x, float ln, float cycles)
         uv += source_yuv(x + d * span, ln).yz * w;
         sum += w;
     }
-    return float3(source_yuv(x, ln).x, uv / sum);
+    // the cable also takes some of the finest brightness detail
+    float side = 0.5 * (source_yuv(x - 0.5, ln).x + source_yuv(x + 0.5, ln).x);
+    return float3(lerp(source_yuv(x, ln).x, side, soft), uv / sum);
 }
 
 float3 secam_lines(float3 here, float3 above, float ln)
@@ -719,8 +736,13 @@ float secam_flare(float x, float ln, bool rf)
 
 float2 secam_fire(float x, float ln, float above, bool rf)
 {
-    float here = secam_flare(x, ln, rf);
-    float prev = secam_flare(x, above, rf);
+    float here = 0.0;
+    float prev = 0.0;
+    [loop] for (int k = 0; k < 2; k++)
+    {
+        float f = secam_flare(x, k == 0 ? ln : above, rf);
+        if (k == 0) here = f; else prev = f;
+    }
     return MOD(floor(ln / field_step()), 2.0) < 0.5 ? float2(here, prev) : float2(prev, here);
 }
 
@@ -744,126 +766,38 @@ float3 picture(float2 tc)
         return lerp(mid, side, type == 1 ? VGA_SOFT : SCART_SOFT);
     }
 
-    float3 v;
-    if (type == 3)
-        v = separate(x, ln, 1.0);
+    bool secam = is_secam();
+    // SECAM needs the line above; so does the PAL delay line on Composite/RF
+    bool second = secam ? type >= 4 : (type >= 5 && is_pal() && TV_DELAYLINE > 0.5);
+    float cycles = type == 3 ? 1.0 : floor(TV_CHROMAW + 0.5);
+    float3 v = float3(0.0, 0.0, 0.0);
+    float3 v2 = float3(0.0, 0.0, 0.0);
+    int count = second ? 2 : 1;
+    [loop] for (int k = 0; k < count; k++)
+    {
+        float l = k == 0 ? ln : prev;
+        float3 r = float3(0.0, 0.0, 0.0);
+        if (type <= 4)
+            r = separate(x, l, cycles, type == 3 ? COMPONENT_SOFT : SVIDEO_SOFT);
+        else
+            r = decode(x, l);
+        if (k == 0) v = r; else v2 = r;
+    }
+    if (secam && type >= 4)
+    {
+        v = secam_lines(v, v2, ln);
+        if (type >= 5)
+            v.yz += secam_fire(x, ln, prev, type == 6);
+    }
     else if (type == 4)
     {
-        float cycles = floor(TV_CHROMAW + 0.5);
-        v = separate(x, ln, cycles);
-        if (is_secam())
-            v = secam_lines(v, separate(x, prev, cycles), ln);
-        else
-        {
-            float a = radians(TV_HUE);
-            v.yz = float2(cos(a) * v.y - sin(a) * v.z, sin(a) * v.y + cos(a) * v.z);
-        }
+        float a = radians(TV_HUE);
+        v.yz = float2(cos(a) * v.y - sin(a) * v.z, sin(a) * v.y + cos(a) * v.z);
     }
-    else
-    {
-        v = decode(x, ln);
-        if (is_secam())
-        {
-            v = secam_lines(v, decode(x, prev), ln);
-            v.yz += secam_fire(x, ln, prev, type == 6);
-        }
-        // the PAL delay line cancels phase errors between neighbouring lines
-        else if (is_pal() && TV_DELAYLINE > 0.5)
-            v.yz = 0.5 * (v.yz + decode(x, prev).yz);
-    }
+    else if (second)
+        v.yz = 0.5 * (v.yz + v2.yz);
     v.yz *= TV_SAT;
     return saturate(to_rgb(v));
-}
-
-// --- On-screen text ---------------------------------------------------------
-// 5x7 font: A C D E F G I L M N O P R S T V W - 0 1 2 3 4 5 6 7 8 9 X H Z
-static const int FONT[217] = {
-    14, 17, 17, 31, 17, 17, 17, 14, 17, 16, 16, 16, 17, 14, 30, 17, 17, 17, 17, 17, 30, 31, 16, 16, 30, 16, 16, 31, 31, 16, 16, 30, 16, 16, 16, 14, 17, 16, 23, 17, 17, 15, 14, 4, 4, 4, 4, 4, 14, 16, 16, 16, 16, 16, 16, 31, 17, 27, 21, 21, 17, 17, 17, 17, 25, 21, 19, 17, 17, 17, 14, 17, 17, 17, 17, 17, 14, 30, 17, 17, 30, 16, 16, 16, 30, 17, 17, 30, 20, 18, 17, 15, 16, 16, 14, 1, 1, 30, 31, 4, 4, 4, 4, 4, 4, 17, 17, 17, 17, 17, 10, 4, 17, 17, 17, 21, 21, 21, 10, 0, 0, 0, 31, 0, 0, 0, 14, 17, 19, 21, 25, 17, 14, 4, 12, 4, 4, 4, 4, 14, 14, 17, 1, 2, 4, 8, 31, 30, 1, 1, 14, 1, 1, 30, 2, 6, 10, 18, 31, 2, 2, 31, 16, 30, 1, 1, 17, 14, 6, 8, 16, 30, 17, 17, 14, 31, 1, 2, 4, 8, 8, 8, 14, 17, 17, 14, 17, 17, 14, 14, 17, 17, 15, 1, 2, 12, 17, 17, 10, 4, 10, 17, 17, 17, 17, 17, 31, 17, 17, 17, 31, 1, 2, 4, 8, 16, 31 };
-static const int WORDS[90] = {      // 9 letters each
-    12, 0, 16, -1, -1, -1, -1, -1, -1, 15, 5, 0, -1, -1, -1, -1, -1, -1, 13, 1, 0, 12, 14, -1, -1, -1, -1, 1, 10, 8, 11, 10, 9, 3, 9, 14, 13, 17, 15, 6, 2, 3, 10, -1, -1, 1, 10, 8, 11, 10, 13, 6, 14, 3, 12, 4, -1, -1, -1, -1, -1, -1, -1, 9, 14, 13, 1, -1, -1, -1, -1, -1, 11, 0, 7, -1, -1, -1, -1, -1, -1, 13, 3, 1, 0, 8, -1, -1, -1, -1 };
-
-bool font_bit(int ch, int column, int row)
-{
-    return MOD(floor(float(FONT[ch * 7 + row]) / exp2(float(4 - column))), 2.0) > 0.5;
-}
-
-bool glyph_pixel(int2 p, int ch)
-{
-    if (ch < 0 || p.y < 0 || p.y >= 7 || p.x % 6 == 5) return false;
-    return font_bit(ch, p.x % 6, p.y);
-}
-
-int digit_count(int value) { return value >= 1000 ? 4 : value >= 100 ? 3 : value >= 10 ? 2 : 1; }
-
-int digit_char(int value, int digits, int k)
-{
-    for (int i = k; i < digits - 1; i++)
-        value /= 10;
-    return 18 + value % 10;                          // 18 = "0"
-}
-
-// "640X480 60HZ", the frame rate only if it was given
-bool info_pixel(int2 p)
-{
-    if (p.x < 0 || p.x >= 16 * 6 || p.y < 0 || p.y >= 7) return false;
-    int2 size = int2(game_size());
-    int at = p.x / 6;
-    int dw = digit_count(size.x), dh = digit_count(size.y);
-    int ch = -1;
-    if (at < dw) ch = digit_char(size.x, dw, at);
-    else if (at == dw) ch = 28;
-    else if (at <= dw + dh) ch = digit_char(size.y, dh, at - dw - 1);
-    else if (OriginalFPS > 1.0)
-    {
-        int fps = int(OriginalFPS + 0.5);
-        int df = digit_count(fps);
-        int k = at - (dw + dh + 2);
-        if (k >= 0 && k < df) ch = digit_char(fps, df, k);
-        else if (k == df) ch = 29;
-        else if (k == df + 1) ch = 30;
-    }
-    return glyph_pixel(p, ch);
-}
-
-bool word_pixel(int2 p, int word)
-{
-    if (p.x < 0 || p.y < 0 || p.y >= 7 || p.x >= 9 * 6 || p.x % 6 == 5) return false;
-    int ch = WORDS[word * 9 + p.x / 6];
-    if (ch < 0) return false;
-    return font_bit(ch, p.x % 6, p.y);
-}
-
-// 1 = text, 0 = its black outline, -1 = picture
-int osd_pixel(int type, float2 tc)
-{
-    float2 gsize = game_size();
-    float2 cell = max(floor(gsize / float2(256.0, 200.0)), 1.0);
-    int2 p = int2(floor(tc * gsize / cell));
-    p -= int2(20, 16);                                     // position
-    if (p.x < -2 || p.y < -2 || p.x >= 194 || p.y >= 52) return -1;
-
-    bool coded = type >= 4;
-    int standard = is_secam() ? 9 : is_pal() ? 8 : 7;
-    int first = coded ? standard : type;
-    int second = coded ? type : -1;
-
-    int result = -1;
-    for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
-        {
-            int2 q = p + int2(dx, dy);
-            if (q.x < 0 || q.y < 0) continue;
-            int2 g = int2(q.x / 2, q.y / 2);              // letters are doubled
-            bool lit = word_pixel(g, first) || info_pixel(g - int2(0, second >= 0 ? 18 : 9));
-            if (second >= 0)
-                lit = lit || word_pixel(g - int2(0, 9), second);
-            if (lit)
-            {
-                if (dx == 0 && dy == 0) return 1;
-                result = 0;
-            }
-        }
-    return result;
 }
 
 float4 PS_Signal(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
@@ -874,6 +808,85 @@ float4 PS_Signal(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     int type = SIG_TYPE;
     float3 col = picture(tc);
+
+    return float4(col, 1.0);
+}
+
+// --- On-screen text ---------------------------------------------------------
+// The 5x7 font, its outline and the words are a lookup table
+// (crt-display-osd.png in the Textures folder), built from the original tables.
+float digit_count(float v) { return v > 999.5 ? 4.0 : v > 99.5 ? 3.0 : v > 9.5 ? 2.0 : 1.0; }
+
+int digit_char(float v, float digits, float k)
+{
+    float e = digits - 1.0 - k;
+    float div = e < 0.5 ? 1.0 : e < 1.5 ? 10.0 : e < 2.5 ? 100.0 : 1000.0;
+    return 18 + int(MOD(floor((v + 0.5) / div), 10.0) + 0.5);      // 18 = "0"
+}
+
+// Character at position "at" of "640X480 60HZ", -1 = blank
+int info_char(float at)
+{
+    if (at > 15.5) return -1;
+    float2 size = game_size();
+    float dw = digit_count(size.x), dh = digit_count(size.y);
+    int ch = -1;
+    if (at < dw - 0.5) ch = digit_char(size.x, dw, at);
+    else if (at < dw + 0.5) ch = 28;
+    else if (at < dw + dh + 0.5) ch = digit_char(size.y, dh, at - dw - 1.0);
+    else if (OriginalFPS > 1.0)
+    {
+        float fps = floor(OriginalFPS + 0.5);
+        float df = digit_count(fps);
+        float k = at - (dw + dh + 2.0);
+        if (k > -0.5 && k < df - 0.5) ch = digit_char(fps, df, k);
+        else if (abs(k - df) < 0.5) ch = 29;
+        else if (abs(k - df - 1.0) < 0.5) ch = 30;
+    }
+    return ch;
+}
+
+int word_char(float at, int word)
+{
+    if (at > 8.5) return -1;
+    return int(tex2Dfetch(sOsdLut, int2(int(at), 16 + word)).r * 255.0 + 0.5) - 1;
+}
+
+// 1 = text, 0 = its black outline, -1 = picture
+int osd_pixel(int type, float2 tc)
+{
+    float2 gsize = game_size();
+    float2 cell = max(floor(gsize / float2(256.0, 200.0)), 1.0);
+    float2 p = floor(tc * gsize / cell) - float2(19.0, 15.0);   // position, outline included
+    if (p.x < 0.0 || p.y < 0.0 || p.x > 193.0 || p.y > 51.0) return -1;
+
+    float row = floor((p.y + 0.5) / 18.0), at = floor((p.x + 0.5) / 12.0);
+    float ly = p.y - row * 18.0, lx = p.x - at * 12.0;
+    if (ly > 15.5) return -1;
+
+    bool coded = type >= 4;
+    int standard = is_secam() ? 9 : is_pal() ? 8 : 7;
+    int ch = -1;
+    if (row < 0.5)
+        ch = word_char(at, coded ? standard : type);
+    else if (coded && row < 1.5)
+        ch = word_char(at, type);
+    else if (row < (coded ? 2.5 : 1.5))
+        ch = info_char(at);
+    if (ch < 0) return -1;
+
+    float v = tex2Dfetch(sOsdLut, int2(ch * 12 + int(lx), int(ly))).r;
+    return v > 0.75 ? 1 : v > 0.25 ? 0 : -1;
+}
+
+float4 PS_Osd(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float2 size = signal_size();
+    if (pos.x >= size.x || pos.y >= size.y) discard;
+    float2 tc = pos.xy / size;
+
+    int type = SIG_TYPE;
+    float3 col = tex2Dfetch(sRaw, int2(pos.xy)).rgb;
 
     // Two values are kept from frame to frame in the alpha channel of the two
     // top left pixels: which mode was shown, and for how many frames.
@@ -887,11 +900,13 @@ float4 PS_Signal(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     bool source_changed = old_size.x > 0.5 && (diff.x > 1.5 || diff.y > 1.5 || rate_changed());
     age = old_mode == mode && !source_changed ? min(age + 1.0, 255.0) : 0.0;
 
+#if CRT_OSD
     if (SIG_STAGE && OSD > 0.5 && age < min(OSD_TIME * 60.0, 255.0))
     {
         int o = osd_pixel(type, tc);
         if (o >= 0) col = o == 1 ? float3(0.1, 1.0, 0.2) : float3(0.0, 0.0, 0.0);
     }
+#endif
 
     float a = 1.0;
     if (px.y == 0 && px.x == 0) a = mode / 255.0;
@@ -905,9 +920,10 @@ float4 PS_Signal(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 // Copyright (C) 2024 Antonio Orefice <kokoko3k@gmail.com>, GPL v3 or later.
 // Changes (Jobima using claude assessment, 2026).
 // ---------------------------------------------------------------------------
-static const float SHAKE[5] = { 0.5, -1.0, 0.5, -0.5, 0.25 };
-static const float TILT[5] = { 1.0, -1.0, 0.5, -0.5, 0.25 };
-static const float WOBBLE[5] = { 0.001, 0.01, 0.1, 0.01, 0.001 };
+float pick(int i, float a, float b, float c, float d, float e)
+{
+    return i == 0 ? a : i == 1 ? b : i == 2 ? c : i == 3 ? d : e;
+}
 
 float4 PS_Glitch(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
@@ -919,10 +935,10 @@ float4 PS_Glitch(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     if (RG_ENABLE < 0.5 || age > 4 || FrameCount <= 10)
         return float4(fetch(sSignal, tc, size).rgb, 1.0);
 
-    float rx = RG_TILT * 0.2 * TILT[age];
+    float rx = RG_TILT * 0.2 * pick(age, 1.0, -1.0, 0.5, -0.5, 0.25);
     float2 co = tc / (1.0 - rx * tc.y);
     bool outside = co.x > 1.0 || co.y > 1.0;               // uncovered by the tilt
-    co.y += RG_SHAKE * SHAKE[age];
+    co.y += RG_SHAKE * pick(age, 0.5, -1.0, 0.5, -0.5, 0.25);
 
     float barsize = RG_SHAKE * RG_BAR_SIZE;
     float past = co.y > 1.0 ? co.y - 1.0 : -co.y;
@@ -930,7 +946,7 @@ float4 PS_Glitch(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     if (past > 0.0 && past < barsize)
         bar = pow(abs(sin(3.141592653589793 * past / barsize)), RG_BAR_SMOOTH) * RG_BAR_STR;
 
-    co.x += sin(co.y * 20.0 + float(FrameCount) * 0.01) * RG_WOBBLE * WOBBLE[age];
+    co.x += sin(co.y * 20.0 + float(FrameCount) * 0.01) * RG_WOBBLE * pick(age, 0.001, 0.01, 0.1, 0.01, 0.001);
 
     float3 col = float3(0.0, 0.0, 0.0);
     if (co.x >= 0.0 && co.x <= 1.0 && co.y >= 0.0 && co.y <= 1.0)
@@ -1030,13 +1046,13 @@ float4 PS_Sense(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     if (tc.x < 0.5)
     {
         float tau = FB_RECOVERY / 100.0;
-        for (int k = 0; k < 16; k++)
+        [loop] for (int k = 0; k < 16; k++)
         {
             float d = float(k) * tau / 5.0;          // covers 3 time constants
             float w = exp(-d / tau);
             float y = max(tc.y - d, 0.0);
             float row = 0.0;
-            for (int i = 0; i < 32; i++)
+            [loop] for (int i = 0; i < 32; i++)
                 row += lum(float2((float(i) + 0.5) / 32.0, y));
             load += w * row / 32.0;
             sum += w;
@@ -1044,8 +1060,8 @@ float4 PS_Sense(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     }
     else
     {
-        for (int j = 0; j < 16; j++)
-        for (int i = 0; i < 16; i++)
+        [loop] for (int j = 0; j < 16; j++)
+        [loop] for (int i = 0; i < 16; i++)
             load += lum((float2(i, j) + 0.5) / 16.0);
         sum = 256.0;
     }
@@ -1105,7 +1121,7 @@ float beam(float bp, int ch, float step_, float field, float2 warped)
     float first = floor(bp);
     float total = 0.0;
 
-    for (int l = -1; l <= 1; l++)
+    [loop] for (int l = -1; l <= 1; l++)
     {
         float cur = first + float(l);
         if (cur < 0.0 || cur >= lines) continue;
@@ -1142,9 +1158,15 @@ float3 field_color(float fp, float step_, float field, float2 warped)
     float shift = (floor(center_dst + 0.5) - center_dst) / sh;
     float p = step_ > 1.0 ? (fp - field + 0.5) / step_ : fp;
     p += shift;
-    return float3(beam(p + VCS, 0, step_, field, warped),
-                  beam(p, 1, step_, field, warped),
-                  beam(p - VCS, 2, step_, field, warped));
+    float3 res = float3(0.0, 0.0, 0.0);
+    [loop] for (int ch = 0; ch < 3; ch++)
+    {
+        float v = beam(p + VCS * float(1 - ch), ch, step_, field, warped);
+        if (ch == 0) res.r = v;
+        else if (ch == 1) res.g = v;
+        else res.b = v;
+    }
+    return res;
 }
 
 float stripe_int(float x, float start, float w)
@@ -1170,19 +1192,16 @@ float4 PS_Beam(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float h = gsize.y;
     bool interlaced = INTERLACE < -0.5 ? (h > 400.0 && h <= 600.0) : INTERLACE > 0.5;
 
-    float3 col;
-    if (interlaced)
+    float step_ = interlaced ? 2.0 : 1.0;
+    float field = interlaced ? MOD(float(FrameCount % 2) + FIELDORDER, 2.0) : 0.0;
+    int passes = interlaced && DEFLICKER > 0.0 ? 2 : 1;
+    float3 col = float3(0.0, 0.0, 0.0);
+    [loop] for (int k = 0; k < passes; k++)
     {
-        float field = MOD(float(FrameCount % 2) + FIELDORDER, 2.0);
-        col = field_color(bp, 2.0, field, warped);
-        if (DEFLICKER > 0.0)
-        {
-            float3 other = field_color(bp, 2.0, 1.0 - field, warped);
-            col = lerp(col, 0.5 * (col + other), DEFLICKER);
-        }
+        float3 c = field_color(bp, step_, k == 0 ? field : 1.0 - field, warped);
+        if (k == 0) col = c;
+        else col = lerp(col, 0.5 * (col + c), DEFLICKER);
     }
-    else
-        col = field_color(bp, 1.0, 0.0, warped);
 
     // Aperture grille, Cromaclear bars and final horizontal blur
     bool phosphor = get_phosphor();
@@ -1282,7 +1301,7 @@ float4 PS_GlowH(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float sum = 0.0;
     float2 tc = pos.xy / out_size();
 
-    for (int i = -24; i <= 24; i++)
+    [loop] for (int i = -24; i <= 24; i++)
     {
         float g = float(i) / 8.0;
         float w = exp(-0.5 * g * g);
@@ -1303,7 +1322,7 @@ float4 PS_Glow(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float stp = 3.0 * sigma / 16.0;
         float3 acc = float3(0.0, 0.0, 0.0);
         float sum = 0.0;
-        for (int i = -16; i <= 16; i++)
+        [loop] for (int i = -16; i <= 16; i++)
         {
             float g = float(i) * 3.0 / 16.0;
             float w = exp(-0.5 * g * g);
@@ -1326,37 +1345,37 @@ float3 clip_value(float3 x)
     return pow(abs(1.0 - 2.0 / (exp(min(p * 2.0, 60.0)) + 1.0)), float3(SOFTCLIP, SOFTCLIP, SOFTCLIP));
 }
 
+float3 glow_at(int2 p)
+{
+    return tex2Dfetch(sGlow, clamp(p, int2(0, 0), int2(OUT_W - 1, OUT_H - 1))).rgb;
+}
+
+float4 PS_Residual(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float3 r = float3(0.0, 0.0, 0.0);
+    [loop] for (int j = -1; j <= 1; j++)
+    [loop] for (int i = -1; i <= 1; i++)
+    {
+        float3 raw = glow_at(int2(pos.xy) + int2(i, j));
+        r += max(raw - clip_value(raw), 0.0);
+    }
+    return float4(r / 9.0, 1.0);
+}
+
 float4 PS_Spread(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float3 img[25];
-    float3 res[25];
     int2 here = int2(pos.xy);
     int2 last = int2(OUT_W - 1, OUT_H - 1);
-    for (int y = 0; y < 5; y++)
-    for (int x = 0; x < 5; x++)
+    float3 second = float3(0.0, 0.0, 0.0);
+    [loop] for (int y = -1; y <= 1; y++)
+    [loop] for (int x = -1; x <= 1; x++)
     {
-        float3 raw = tex2Dfetch(sGlow, clamp(here + int2(x - 2, y - 2), int2(0, 0), last)).rgb;
-        img[y * 5 + x] = clip_value(raw);
-        res[y * 5 + x] = max(raw - img[y * 5 + x], 0.0);
+        int2 p = clamp(here + int2(x, y), int2(0, 0), last);
+        float3 r = tex2Dfetch(sResidual, p).rgb;
+        second += max(r - (1.0 - clip_value(glow_at(p))), 0.0);
     }
-
-    float3 first = float3(0.0, 0.0, 0.0);    // blurred residual at the center pixel
-    float3 second = float3(0.0, 0.0, 0.0);   // blurred remainder after the first pass
-    for (int y = 1; y <= 3; y++)
-    for (int x = 1; x <= 3; x++)
-    {
-        float3 r = float3(0.0, 0.0, 0.0);
-        for (int j = -1; j <= 1; j++)
-        for (int i = -1; i <= 1; i++)
-            r += res[(y + j) * 5 + x + i];
-        r /= 9.0;
-        if (x == 2 && y == 2) first = r;
-        second += max(r - (1.0 - img[y * 5 + x]), 0.0);
-    }
-    second /= 9.0;
-
-    float3 col = min(img[12] + first, 1.0);
-    return float4(min(col + second, 1.0), 1.0);
+    float3 col = min(clip_value(glow_at(here)) + tex2Dfetch(sResidual, here).rgb, 1.0);
+    return float4(min(col + second / 9.0, 1.0), 1.0);
 }
 
 float hal_sigma()
@@ -1371,7 +1390,7 @@ float3 hal_blur(sampler tex, float2 tc, float2 axis)
     float stp = 3.0 * hal_sigma() / 24.0;
     float3 acc = float3(0.0, 0.0, 0.0);
     float sum = 0.0;
-    for (int i = -24; i <= 24; i++)
+    [loop] for (int i = -24; i <= 24; i++)
     {
         float g = float(i) / 8.0;
         float w = exp(-0.5 * g * g);
@@ -1425,7 +1444,8 @@ technique CRT_Display <
     pass { VertexShader = VS; PixelShader = PS_CopyAfter; RenderTarget = texAfterPrev; }
     pass { VertexShader = VS; PixelShader = PS_CopySigState; RenderTarget = texSigState; }
     pass { VertexShader = VS; PixelShader = PS_Source; RenderTarget = texSource; }
-    pass { VertexShader = VS; PixelShader = PS_Signal; RenderTarget = texSignal; }
+    pass { VertexShader = VS; PixelShader = PS_Signal; RenderTarget = texRaw; }
+    pass { VertexShader = VS; PixelShader = PS_Osd; RenderTarget = texSignal; }
     pass { VertexShader = VS; PixelShader = PS_Glitch; RenderTarget = texGlitch; }
     pass { VertexShader = VS; PixelShader = PS_HBeam; RenderTarget = texHBeam; }
     pass { VertexShader = VS; PixelShader = PS_Sense; RenderTarget = texSense; }
@@ -1434,6 +1454,7 @@ technique CRT_Display <
     pass { VertexShader = VS; PixelShader = PS_PersistMix; RenderTarget = texPersist; }
     pass { VertexShader = VS; PixelShader = PS_GlowH; RenderTarget = texGlowH; }
     pass { VertexShader = VS; PixelShader = PS_Glow; RenderTarget = texGlow; }
+    pass { VertexShader = VS; PixelShader = PS_Residual; RenderTarget = texResidual; }
     pass { VertexShader = VS; PixelShader = PS_Spread; RenderTarget = texSpread; }
     pass { VertexShader = VS; PixelShader = PS_HalationH; RenderTarget = texHalH; }
     pass { VertexShader = VS; PixelShader = PS_Final; }
