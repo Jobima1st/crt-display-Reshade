@@ -37,11 +37,6 @@
     #define OriginalFPS 60          // 50 for PAL games
 #endif
 
-// 0 = leave the on-screen text out of the compiled shader (loads faster)
-#ifndef CRT_OSD
-    #define CRT_OSD 1
-#endif
-
 #define OUT_W AspectSize_X
 #define OUT_H AspectSize_Y
 #define SIG_W (Resolution_X * 2)
@@ -900,13 +895,11 @@ float4 PS_Osd(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     bool source_changed = old_size.x > 0.5 && (diff.x > 1.5 || diff.y > 1.5 || rate_changed());
     age = old_mode == mode && !source_changed ? min(age + 1.0, 255.0) : 0.0;
 
-#if CRT_OSD
     if (SIG_STAGE && OSD > 0.5 && age < min(OSD_TIME * 60.0, 255.0))
     {
         int o = osd_pixel(type, tc);
         if (o >= 0) col = o == 1 ? float3(0.1, 1.0, 0.2) : float3(0.0, 0.0, 0.0);
     }
-#endif
 
     float a = 1.0;
     if (px.y == 0 && px.x == 0) a = mode / 255.0;
